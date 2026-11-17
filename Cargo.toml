@@ -1,0 +1,32 @@
+[package]
+name = "oxivault"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Bitwarden-style password vault that follows the HyDE wallbash theme"
+
+[dependencies]
+eframe = "0.37.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+zeroize = { version = "1", features = ["derive"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+des = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+bip39 = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
