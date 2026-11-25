@@ -4,6 +4,7 @@
 
 mod app;
 mod cli;
+mod finger;
 mod passgen;
 mod import;
 mod theme;

@@ -267,6 +267,8 @@ struct File {
     data: String,
     #[serde(default)]
     hint: String,
+    #[serde(default)]
+    fingerprint: bool,
 }
 
 pub struct Vault {
@@ -276,6 +278,8 @@ pub struct Vault {
     salt: [u8; 16],
     kdf: Kdf,
     pub hint: String,
+    /// The desktop keyring holds this vault's key for fingerprint unlocking.
+    pub fingerprint: bool,
     pub data: Data,
 }
 
@@ -295,12 +299,21 @@ fn derive(master: &str, salt: &[u8], kdf: Kdf) -> Result<Zeroizing<[u8; 32]>, St
 impl Vault {
     pub fn create(path: Option<PathBuf>, master: &str, hint: &str, kdf: Kdf) -> Result<Self, String> {
         let salt: [u8; 16] = random_bytes();
-        let v = Self { path, key: derive(master, &salt, kdf)?, salt, kdf, hint: hint.trim().into(), data: Data::default() };
+        let v = Self { path, key: derive(master, &salt, kdf)?, salt, kdf, hint: hint.trim().into(), fingerprint: false, data: Data::default() };
         v.save()?;
         Ok(v)
     }
 
     pub fn open(path: &Path, master: &str) -> Result<Self, String> {
+        Self::open_with(path, "Wrong master password", |salt, kdf| derive(master, salt, kdf))
+    }
+
+    /// Opens with the key itself, as fingerprint unlocking does.
+    pub fn open_key(path: &Path, key: &[u8; 32]) -> Result<Self, String> {
+        Self::open_with(path, "The saved fingerprint key doesn't fit this vault any more. Use your master password, then turn fingerprint off and on in Settings", |_, _| Ok(Zeroizing::new(*key)))
+    }
+
+    fn open_with(path: &Path, refused: &str, key: impl FnOnce(&[u8; 16], Kdf) -> Result<Zeroizing<[u8; 32]>, String>) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let f: File = serde_json::from_str(&text).map_err(|e| format!("{} is not an Oxivault file: {e}", path.display()))?;
         if f.format != "oxivault" || f.kdf != "argon2id" {
@@ -312,14 +325,14 @@ impl Vault {
         let salt: [u8; 16] = b64_decode(&f.salt).and_then(|s| s.try_into().ok()).ok_or("The vault file is damaged (salt)")?;
         let nonce = b64_decode(&f.nonce).filter(|n| n.len() == 24).ok_or("The vault file is damaged (nonce)")?;
         let blob = b64_decode(&f.data).ok_or("The vault file is damaged (data)")?;
-        let key = derive(master, &salt, f.kdf_params)?;
+        let key = key(&salt, f.kdf_params)?;
         let plain = Zeroizing::new(
             XChaCha20Poly1305::new(key.as_ref().into())
                 .decrypt(XNonce::from_slice(&nonce), Payload { msg: &blob, aad: AAD })
-                .map_err(|_| "Wrong master password".to_string())?,
+                .map_err(|_| refused.to_string())?,
         );
         let data = serde_json::from_slice(&plain).map_err(|e| format!("The vault opened but its contents can't be read: {e}"))?;
-        Ok(Self { path: Some(path.into()), key, salt, kdf: f.kdf_params, hint: f.hint, data })
+        Ok(Self { path: Some(path.into()), key, salt, kdf: f.kdf_params, hint: f.hint, fingerprint: f.fingerprint, data })
     }
 
     /// Re-encrypts everything with a fresh nonce and replaces the file atomically.
@@ -339,8 +352,13 @@ impl Vault {
             nonce: b64_encode(&nonce),
             data: b64_encode(&blob),
             hint: self.hint.clone(),
+            fingerprint: self.fingerprint,
         };
         write_private(path, serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?.as_bytes())
+    }
+
+    pub fn key(&self) -> &[u8; 32] {
+        &self.key
     }
 
     pub fn check_master(&self, master: &str) -> bool {
@@ -389,13 +407,18 @@ impl Vault {
         d.items.extend([card, id, note]);
         d.items[0].notes = "Recovery codes are in the safe.".into();
         d.items[0].custom = vec![Field { name: "Team".into(), value: "Platform".into(), hidden: false }, Field { name: "API token".into(), value: "tok_demo_8d1f2c".into(), hidden: true }];
-        Self { path: None, key: Zeroizing::new([0; 32]), salt: [0; 16], kdf: Kdf::default(), hint: String::new(), data: d }
+        Self { path: None, key: Zeroizing::new([0; 32]), salt: [0; 16], kdf: Kdf::default(), hint: String::new(), fingerprint: false, data: d }
     }
 
     #[cfg(test)]
     pub fn kdf(&self) -> Kdf {
         self.kdf
     }
+}
+
+/// Whether fingerprint unlocking is on, readable before the vault opens.
+pub fn read_fingerprint(path: &Path) -> bool {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<File>(&t).ok()).is_some_and(|f| f.fingerprint)
 }
 
 pub fn read_hint(path: &Path) -> String {
@@ -516,6 +539,15 @@ mod tests {
         assert_eq!(o.data.items[0].password, "s3cret-pass");
         assert_eq!(o.data.find("mail").unwrap().name, "Mail");
         assert!(o.data.find("nope").is_err());
+
+        // The key alone opens it too (fingerprint), another key doesn't.
+        assert!(!read_fingerprint(&path));
+        let mut k = Vault::open_key(&path, o.key()).unwrap();
+        k.fingerprint = true;
+        k.save().unwrap();
+        assert!(read_fingerprint(&path));
+        assert!(Vault::open(&path, "correct horse").unwrap().fingerprint);
+        assert!(Vault::open_key(&path, &[7; 32]).is_err());
 
         // A flipped bit anywhere in the ciphertext is refused.
         let mut f: serde_json::Value = serde_json::from_str(&text).unwrap();

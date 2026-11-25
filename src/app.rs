@@ -1,5 +1,6 @@
 //! Application state and what the buttons do; drawing lives in `views.rs`.
 
+use crate::finger::{self, Scan};
 use crate::import::{self, Found};
 use crate::theme::{Palette, Watcher};
 use crate::vault::{now, Item, Kind, Past, Vault};
@@ -52,6 +53,10 @@ pub struct Lock {
     pub busy: bool,
     pub create: bool,
     pub show_hint: bool,
+    /// Fingerprint unlocking is on for this vault.
+    pub fingerprint: bool,
+    /// Waiting for a finger; typing the password works meanwhile.
+    pub scan: Option<Scan<Vault>>,
 }
 
 pub struct Edit {
@@ -76,6 +81,10 @@ pub struct SettingsState {
     pub confirm: String,
     pub hint: String,
     pub error: Option<String>,
+    /// Turning fingerprint on: the master password, then a touch.
+    pub finger_pw: String,
+    pub finger_error: Option<String>,
+    pub finger_scan: Option<Scan<()>>,
 }
 
 pub enum Modal {
@@ -175,6 +184,33 @@ impl Session {
         if let Err(e) = self.vault.save() {
             notice.say(format!("Couldn't save the vault: {e}"), false);
         }
+    }
+
+    /// The touch that turns fingerprint on came in: keep the key in the keyring.
+    fn finish_fingerprint(&mut self, notice: &mut Notice) {
+        let Some(Modal::Settings(st)) = &mut self.modal else { return };
+        let Some(r) = st.finger_scan.as_ref().and_then(|s| s.rx.try_recv().ok()) else { return };
+        st.finger_scan = None;
+        let Some(path) = self.vault.path.clone() else { return };
+        let r = r.and_then(|()| finger::store(&path, self.vault.key())).and_then(|()| {
+            self.vault.fingerprint = true;
+            self.vault.save().inspect_err(|_| self.vault.fingerprint = false)
+        });
+        match r {
+            Ok(()) => notice.say("Fingerprint unlocking is on", true),
+            Err(e) => {
+                finger::clear(&path).ok();
+                st.finger_error = Some(e);
+            }
+        }
+    }
+
+    /// Forgets the key in the keyring.
+    pub fn fingerprint_off(&mut self) -> Result<(), String> {
+        let Some(path) = self.vault.path.clone() else { return Ok(()) };
+        finger::clear(&path)?;
+        self.vault.fingerprint = false;
+        self.vault.save()
     }
 
     /// Items shown for the filter and search, sorted by name.
@@ -343,7 +379,23 @@ impl App {
         } else {
             Screen::Locked(Lock::new(!path.exists()))
         };
-        Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, shot: shot.map(|p| (p, 0)), shot_rx: None }
+        let wait = shot.is_none();
+        let mut app = Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, shot: shot.map(|p| (p, 0)), shot_rx: None };
+        // At start only: after an auto-lock the reader stays free for the screen lock.
+        if wait {
+            app.unlock_finger(&cc.egui_ctx);
+        }
+        app
+    }
+
+    /// Waits for a finger in the background.
+    pub fn unlock_finger(&mut self, ctx: &egui::Context) {
+        let Screen::Locked(l) = &mut self.screen else { return };
+        if l.busy || l.scan.is_some() || !l.fingerprint {
+            return;
+        }
+        l.error = None;
+        l.scan = Some(Scan::start(ctx, |stop| finger::unlock(&crate::vault::vault_path(), stop)));
     }
 
     /// Opens or creates the vault in the background (Argon2 takes a moment).
@@ -362,6 +414,7 @@ impl App {
                 return;
             }
         }
+        l.scan = None;
         l.busy = true;
         l.error = None;
         let (tx, rx) = channel();
@@ -391,6 +444,18 @@ impl App {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
+        if let Screen::Locked(l) = &mut self.screen {
+            if let Some(r) = l.scan.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+                l.scan = None;
+                match r {
+                    Ok(v) => {
+                        self.screen = Screen::Open(Box::new(Session::new(v)));
+                        self.last_input = Instant::now();
+                    }
+                    Err(e) => l.error = Some(e),
+                }
+            }
+        }
         if let Some(rx) = &self.unlock_rx {
             if let Ok(r) = rx.try_recv() {
                 self.unlock_rx = None;
@@ -423,6 +488,7 @@ impl App {
             self.last_input = Instant::now();
         }
         if let Screen::Open(s) = &mut self.screen {
+            s.finish_fingerprint(&mut self.notice);
             if let Some(Modal::Import(st)) = &mut s.modal {
                 if let Some(found) = st.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     st.rx = None;
@@ -465,7 +531,7 @@ impl App {
 
 impl Lock {
     pub fn new(create: bool) -> Self {
-        Self { password: String::new(), confirm: String::new(), hint: String::new(), error: None, busy: false, create, show_hint: false }
+        Self { password: String::new(), confirm: String::new(), hint: String::new(), error: None, busy: false, create, show_hint: false, fingerprint: !create && crate::vault::read_fingerprint(&crate::vault::vault_path()), scan: None }
     }
 }
 
@@ -492,7 +558,7 @@ impl ImportState {
 
 impl SettingsState {
     pub fn new(hint: &str) -> Self {
-        Self { old: String::new(), new: String::new(), confirm: String::new(), hint: hint.into(), error: None }
+        Self { old: String::new(), new: String::new(), confirm: String::new(), hint: hint.into(), error: None, finger_pw: String::new(), finger_error: None, finger_scan: None }
     }
 }
 

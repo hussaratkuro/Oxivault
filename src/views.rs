@@ -213,7 +213,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .show(ui, |ui| status_bar(&app.screen, ui, &pal, theme));
     if matches!(app.screen, Screen::Locked(_)) {
-        if lock_screen(app, ui, &pal) {
+        let (password, finger) = lock_screen(app, ui, &pal);
+        if finger {
+            app.unlock_finger(&ctx);
+        } else if password {
             app.unlock();
         }
     } else if main_screen(app, ui, &pal) {
@@ -249,10 +252,10 @@ fn status_bar(screen: &Screen, ui: &mut Ui, pal: &Palette, theme: &str) {
 
 // ── lock screen ─────────────────────────────────────────────────────────────
 
-/// Returns true when unlock (or create) was asked for.
-fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> bool {
-    let Screen::Locked(l) = &mut app.screen else { return false };
-    let mut submit = false;
+/// Returns (unlock or create was asked for, fingerprint was asked for).
+fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
+    let Screen::Locked(l) = &mut app.screen else { return (false, false) };
+    let (mut submit, mut finger) = (false, false);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.base)).show(ui, |ui| {
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -280,6 +283,10 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> bool {
                         ui.label(
                             RichText::new(if l.create {
                                 "Choose a master password. It encrypts everything in the vault and can't be recovered if you forget it."
+                            } else if l.scan.is_some() {
+                                "Touch the fingerprint reader, or type your master password."
+                            } else if l.fingerprint {
+                                "Use your fingerprint or type your master password."
                             } else {
                                 "Type your master password to unlock."
                             })
@@ -314,7 +321,9 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> bool {
                         ui.label(RichText::new("Hint (optional — stored unencrypted, so don't give the password away)").size(12.0).color(pal.subtext0));
                         ui.add_enabled(!l.busy, egui::TextEdit::singleline(&mut l.hint).hint_text("Something only you understand").desired_width(f32::INFINITY));
                     } else if enter {
-                        submit = true;
+                        // Enter without a password asks for the finger.
+                        finger = l.fingerprint && l.password.is_empty();
+                        submit = !finger;
                     }
                     if let Some(e) = &l.error {
                         ui.add_space(6.0);
@@ -328,6 +337,17 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> bool {
                         });
                     } else if ui.add(primary(if l.create { "\u{f132}  Create vault" } else { "\u{f09c}  Unlock" }, pal).min_size(vec2(ui.available_width(), 38.0))).clicked() {
                         submit = true;
+                    }
+                    if l.fingerprint && !l.busy {
+                        ui.add_space(6.0);
+                        if l.scan.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Waiting for your finger…");
+                            });
+                        } else if ui.add(egui::Button::new("\u{f0a6}  Use fingerprint").min_size(vec2(ui.available_width(), 34.0))).clicked() {
+                            finger = true;
+                        }
                     }
                     if !l.create {
                         ui.add_space(6.0);
@@ -343,7 +363,7 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> bool {
                 });
         });
     });
-    submit
+    (submit, finger)
 }
 
 // ── main screen ─────────────────────────────────────────────────────────────
@@ -1385,7 +1405,7 @@ fn modals(s: &mut Session, ctx: &egui::Context, pal: &Palette, notice: &mut Noti
             (r.inner && !r.should_close(), Modal::Import(st))
         }
         Modal::Settings(mut st) => {
-            let r = egui::Modal::new(Id::unique("settings")).show(ctx, |ui| settings_modal(s, &mut st, ui, pal, notice, &mut next));
+            let r = egui::Modal::new(Id::unique("settings")).show(ctx, |ui| egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 60.0).show(ui, |ui| settings_modal(s, &mut st, ui, pal, notice, &mut next)).inner);
             (r.inner && !r.should_close(), Modal::Settings(st))
         }
         Modal::Delete { id, forever } => {
@@ -1639,6 +1659,8 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
     if before != s.vault.data.settings {
         s.save(notice);
     }
+    section_title(ui, "FINGERPRINT", pal);
+    card(ui, pal, |ui| fingerprint_settings(s, st, ui, pal, notice));
     section_title(ui, "MASTER PASSWORD", pal);
     card(ui, pal, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -1663,7 +1685,18 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
             } else {
                 match s.vault.change_master(&st.new, &st.hint) {
                     Ok(()) => {
-                        notice.say("Master password changed", true);
+                        // The key changed with it, so the keyring needs the new one.
+                        let renewed = match &s.vault.path {
+                            Some(p) if s.vault.fingerprint => crate::finger::store(p, s.vault.key()),
+                            _ => Ok(()),
+                        };
+                        match renewed {
+                            Ok(()) => notice.say("Master password changed", true),
+                            Err(e) => {
+                                let off = s.fingerprint_off().is_ok();
+                                notice.say(format!("Master password changed. {}: {e}", if off { "Fingerprint unlocking was turned off" } else { "Fingerprint unlocking won't work" }), false);
+                            }
+                        }
                         keep = false;
                         None
                     }
@@ -1676,7 +1709,7 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
     card(ui, pal, |ui| {
         let p = s.vault.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "demo vault (not saved)".into());
         ui.label(RichText::new(format!("Vault file: {p}  (the previous save is kept beside it as .bak)")).size(12.0).color(pal.subtext0));
-        ui.label(RichText::new("Other apps get a password with:\noxivault credential get --ref \"<name>\" --password-stdin").font(mono(11.5)).color(pal.subtext0));
+        ui.label(RichText::new("Other apps get a password with:\noxivault credential get --ref \"<name>\" --password-stdin\n(or --fingerprint instead of --password-stdin)").font(mono(11.5)).color(pal.subtext0));
         ui.horizontal(|ui| {
             if ui.button("\u{f019}  Import…").clicked() {
                 *next = Some(Modal::Import(ImportState::new()));
@@ -1690,6 +1723,45 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
         keep = false;
     }
     keep
+}
+
+fn fingerprint_settings(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Palette, notice: &mut Notice) {
+    let note = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).size(12.0).color(pal.subtext0));
+    if s.vault.fingerprint {
+        ui.label("A fingerprint unlocks this vault; your master password still works.");
+        note(ui, "In an app that only has a password box, type one space as the Oxivault master password and press Enter, then touch the reader.");
+        if ui.button("Turn off").clicked() {
+            match s.fingerprint_off() {
+                Ok(()) => notice.say("Fingerprint unlocking is off", true),
+                Err(e) => st.finger_error = Some(e),
+            }
+        }
+    } else if st.finger_scan.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Touch the fingerprint reader…");
+            if ui.button("Cancel").clicked() {
+                st.finger_scan = None;
+            }
+        });
+    } else {
+        note(ui, "Any finger enrolled for your account will open the vault. Its key is kept in your desktop keyring, where programs already running as you could reach it.");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut st.finger_pw).password(true).hint_text("Master password").desired_width(260.0));
+            if ui.add_enabled(!st.finger_pw.is_empty(), primary("Turn on", pal)).clicked() {
+                let pw = zeroize::Zeroizing::new(std::mem::take(&mut st.finger_pw));
+                if s.vault.check_master(&pw) {
+                    st.finger_error = None;
+                    st.finger_scan = Some(crate::finger::Scan::start(ui.ctx(), crate::finger::verify));
+                } else {
+                    st.finger_error = Some("The master password is wrong".into());
+                }
+            }
+        });
+    }
+    if let Some(e) = &st.finger_error {
+        ui.colored_label(pal.red, e);
+    }
 }
 
 fn toast(n: &mut Notice, ctx: &egui::Context, pal: &Palette) {
