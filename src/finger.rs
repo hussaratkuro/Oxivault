@@ -263,7 +263,7 @@ fn stdin_pipe() -> Option<std::fs::File> {
     (kind.is_fifo() || kind.is_socket()).then_some(file)
 }
 
-fn announce(app: &str, reference: &str) {
+pub fn announce(app: &str, reference: &str) {
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
         eprintln!("Touch the fingerprint reader");

@@ -146,6 +146,11 @@ pub struct App {
     pub notice: Notice,
     pub last_input: Instant,
     unlock_rx: Option<Receiver<Result<Vault, String>>>,
+    /// The phone, through Oxidroid.
+    pub phone: Option<crate::phone::Phone>,
+    /// The browser add-on's way in.
+    bridge: Option<crate::browser::Bridge>,
+    phone_poll: Instant,
     /// --screenshot: file and frames drawn so far.
     shot: Option<(PathBuf, u32)>,
     shot_rx: Option<Receiver<Result<(), String>>>,
@@ -380,7 +385,7 @@ impl App {
             Screen::Locked(Lock::new(!path.exists()))
         };
         let wait = shot.is_none();
-        let mut app = Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, shot: shot.map(|p| (p, 0)), shot_rx: None };
+        let mut app = Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, phone: wait.then(|| crate::phone::Phone::start(&cc.egui_ctx, crate::phone::socket())), phone_poll: Instant::now(), bridge: wait.then(|| crate::browser::Bridge::start(&cc.egui_ctx, path.clone())).flatten(), shot: shot.map(|p| (p, 0)), shot_rx: None };
         // At start only: after an auto-lock the reader stays free for the screen lock.
         if wait {
             app.unlock_finger(&cc.egui_ctx);
@@ -473,6 +478,7 @@ impl App {
                 }
             }
         }
+        self.phone_tick();
         if self.last_poll.elapsed() >= Duration::from_secs(2) {
             self.last_poll = Instant::now();
             if self.watcher.poll() {
@@ -503,7 +509,88 @@ impl App {
                 self.lock();
             }
         }
+        self.browser_tick();
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Unlocked from the browser, logins it saved, and what it may know.
+    fn browser_tick(&mut self) {
+        let Some(b) = self.bridge.clone() else { return };
+        if b.take_lock() && matches!(self.screen, Screen::Open(_)) {
+            self.lock();
+        }
+        if matches!(self.screen, Screen::Locked(_)) {
+            if let Some(v) = b.take_opened() {
+                self.screen = Screen::Open(Box::new(Session::new(v)));
+                self.last_input = Instant::now();
+                self.notice.say("Unlocked from your browser", true);
+            }
+        }
+        if let Screen::Open(s) = &mut self.screen {
+            let pending = s.vault.path.as_deref().map(crate::browser::take_waiting).unwrap_or_default();
+            if !pending.is_empty() {
+                crate::browser::take_in(&mut s.vault.data.items, &pending);
+                s.save(&mut self.notice);
+                self.notice.say(if pending.len() == 1 { format!("Saved {} from your browser", pending[0].name) } else { format!("Saved {} logins from your browser", pending.len()) }, true);
+            }
+        }
+        match &self.screen {
+            Screen::Open(s) => b.sync(Some(&s.vault).filter(|v| v.path.is_some()), self.last_input, false),
+            Screen::Locked(l) => b.sync(None, self.last_input, l.scan.is_some()),
+        }
+    }
+
+    /// The phone's answers, edits and copy.
+    fn phone_tick(&mut self) {
+        use crate::phone::Heard;
+        let Some(p) = &mut self.phone else { return };
+        for h in p.take() {
+            let Screen::Locked(l) = &mut self.screen else {
+                // Open: Oxidroid didn't take the copy.
+                if let Heard::No(why) = h {
+                    self.notice.say(why, false);
+                }
+                continue;
+            };
+            match h {
+                Heard::Key(k) => match Vault::open_key(&crate::vault::vault_path(), &k) {
+                    Ok(v) => {
+                        self.screen = Screen::Open(Box::new(Session::new(v)));
+                        self.last_input = Instant::now();
+                        self.notice.say(format!("Unlocked with {}", p.name), true);
+                    }
+                    Err(e) => {
+                        l.error = Some(e);
+                        p.refused = true;
+                    }
+                },
+                Heard::No(why) => l.error = Some(why),
+            }
+        }
+        match &mut self.screen {
+            Screen::Locked(l) => {
+                if !l.create && !l.busy && p.ready() && !p.asking && !p.refused {
+                    p.ask();
+                }
+            }
+            Screen::Open(s) => {
+                p.cancel();
+                if self.phone_poll.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+                self.phone_poll = Instant::now();
+                if let Some((file, rev)) = p.edit.take().filter(|_| s.vault.data.settings.phone_copy) {
+                    match crate::phone::take_edit(&mut s.vault, &file, rev) {
+                        Ok(0) => self.notice.say("Took in the changes from the phone", true),
+                        Ok(n) => self.notice.say(format!("Took in the changes from the phone; {n} changed here too, so both versions are kept"), true),
+                        Err(e) => self.notice.say(e, false),
+                    }
+                }
+                if let Some(why) = p.keep(&s.vault) {
+                    self.notice.say(why, false);
+                }
+            }
+        }
     }
 
     fn screenshot(&mut self, ctx: &egui::Context) {

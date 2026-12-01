@@ -1,0 +1,2 @@
+# The browser add-on's public key (it fixes the add-on's address); not a secret.
+browser/manifest.json:generic-api-key:6

@@ -254,6 +254,8 @@ fn status_bar(screen: &Screen, ui: &mut Ui, pal: &Palette, theme: &str) {
 
 /// Returns (unlock or create was asked for, fingerprint was asked for).
 fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
+    let phone = app.phone.as_ref().filter(|p| p.ready()).map(|p| (p.name.clone(), p.asking));
+    let mut again = false;
     let Screen::Locked(l) = &mut app.screen else { return (false, false) };
     let (mut submit, mut finger) = (false, false);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.base)).show(ui, |ui| {
@@ -349,6 +351,17 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
                             finger = true;
                         }
                     }
+                    if let Some((name, asking)) = phone.as_ref().filter(|_| !l.create && !l.busy) {
+                        ui.add_space(6.0);
+                        if *asking {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("Or approve it on {name} with its fingerprint"));
+                            });
+                        } else if ui.add(egui::Button::new(format!("\u{f10b}  Ask {name} again")).min_size(vec2(ui.available_width(), 34.0))).clicked() {
+                            again = true;
+                        }
+                    }
                     if !l.create {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -363,6 +376,11 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
                 });
         });
     });
+    if again {
+        if let Some(p) = &mut app.phone {
+            p.refused = false;
+        }
+    }
     (submit, finger)
 }
 
@@ -1655,6 +1673,9 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
                 }
             });
         });
+        ui.checkbox(&mut set.phone_copy, "Keep a copy on the phone (through Oxidroid)").on_hover_text(
+            "Each save goes, still encrypted, to the phone paired with Oxidroid, with the vault's key, which the phone keeps behind its fingerprint. Edits there come back and merge here, and the phone can approve unlocking this vault",
+        );
     });
     if before != s.vault.data.settings {
         s.save(notice);

@@ -36,4 +36,27 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$HOME/.local/share/applications"
 fi
 
+# The browser add-on: its folder, and the note telling Chromium-family
+# browsers (Vivaldi, Chromium, Chrome, Brave, Edge) which helper it may start.
+extension_dir="$HOME/.local/share/$name/browser-extension"
+mkdir -p "$extension_dir"
+cp -r browser/. "$extension_dir/"
+extension_id="$(sed -n 's/.*EXTENSION_ID: &str = "\(.*\)";/\1/p' src/browser.rs)"
+for browser_dir in vivaldi chromium google-chrome BraveSoftware/Brave-Browser microsoft-edge; do
+  config="$HOME/.config/$browser_dir"
+  [ -d "$config" ] || continue
+  mkdir -p "$config/NativeMessagingHosts"
+  cat > "$config/NativeMessagingHosts/com.oxivault.browser.json" <<HOST
+{
+  "name": "com.oxivault.browser",
+  "description": "Oxivault",
+  "path": "$HOME/.local/bin/$name",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://$extension_id/"]
+}
+HOST
+done
+echo "Browser add-on: open your browser's extensions page, turn on developer mode,"
+echo "choose \"Load unpacked\" and pick $extension_dir"
+
 echo "Installed $name in $HOME/.local/bin (rofi lists it as \"Oxivault\")"

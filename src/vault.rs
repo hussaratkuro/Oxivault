@@ -186,11 +186,13 @@ pub struct Settings {
     /// Seconds before a copied secret is cleared from the clipboard; 0 never.
     pub clipboard_secs: u32,
     pub generator: GenOptions,
+    /// Send each save to the phone paired with Oxidroid.
+    pub phone_copy: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_lock_min: 15, clipboard_secs: 30, generator: GenOptions::default() }
+        Self { auto_lock_min: 15, clipboard_secs: 30, generator: GenOptions::default(), phone_copy: false }
     }
 }
 
@@ -203,6 +205,12 @@ pub struct Data {
     pub generated: Vec<Past>,
     #[zeroize(skip)]
     pub settings: Settings,
+    /// Each item's `updated` when this vault and the phone's copy last agreed.
+    #[zeroize(skip)]
+    pub phone_base: std::collections::BTreeMap<String, i64>,
+    /// The phone's last edit taken in.
+    #[zeroize(skip)]
+    pub phone_merged: u64,
 }
 
 impl Data {
@@ -313,9 +321,20 @@ impl Vault {
         Self::open_with(path, "The saved fingerprint key doesn't fit this vault any more. Use your master password, then turn fingerprint off and on in Settings", |_, _| Ok(Zeroizing::new(*key)))
     }
 
+    /// Another copy of this vault (the phone's), opened with its key.
+    pub fn read_with(text: &str, key: &[u8; 32]) -> Result<Self, String> {
+        let mut v = Self::open_text(Path::new("the phone's copy"), text, "The phone's copy was sealed with another master password", |_, _| Ok(Zeroizing::new(*key)))?;
+        v.path = None;
+        Ok(v)
+    }
+
     fn open_with(path: &Path, refused: &str, key: impl FnOnce(&[u8; 16], Kdf) -> Result<Zeroizing<[u8; 32]>, String>) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let f: File = serde_json::from_str(&text).map_err(|e| format!("{} is not an Oxivault file: {e}", path.display()))?;
+        Self::open_text(path, &text, refused, key)
+    }
+
+    fn open_text(path: &Path, text: &str, refused: &str, key: impl FnOnce(&[u8; 16], Kdf) -> Result<Zeroizing<[u8; 32]>, String>) -> Result<Self, String> {
+        let f: File = serde_json::from_str(text).map_err(|e| format!("{} is not an Oxivault file: {e}", path.display()))?;
         if f.format != "oxivault" || f.kdf != "argon2id" {
             return Err(format!("{} is not an Oxivault file", path.display()));
         }
@@ -336,9 +355,28 @@ impl Vault {
     }
 
     /// Re-encrypts everything with a fresh nonce and replaces the file atomically.
+    /// Includes the logins the browser add-on saved meanwhile.
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
-        let plain = Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| e.to_string())?);
+        let pending = crate::browser::inbox();
+        if crate::browser::waiting(&pending, path).next().is_none() {
+            return self.write(&self.data);
+        }
+        let mut data = self.data.clone();
+        crate::browser::take_in(&mut data.items, crate::browser::waiting(&pending, path));
+        let r = self.write(&data);
+        data.zeroize();
+        r
+    }
+
+    /// For the browser add-on, which holds the save lock already.
+    pub fn write_file(&self) -> Result<(), String> {
+        self.write(&self.data)
+    }
+
+    fn write(&self, data: &Data) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|e| e.to_string())?);
         let nonce: [u8; 24] = random_bytes();
         let blob = XChaCha20Poly1305::new(self.key.as_ref().into())
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad: AAD })

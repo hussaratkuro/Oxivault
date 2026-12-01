@@ -26,6 +26,8 @@ const USAGE: &str = "usage:\n  oxivault                     open the vault windo
 /// Some(exit code) when the arguments asked for the command line.
 pub fn run(args: &[String]) -> Option<i32> {
     match args.first().map(String::as_str) {
+        // The browser starts us with the add-on's address.
+        Some(origin) if origin.starts_with("chrome-extension://") => Some(crate::browser::host(origin)),
         Some("credential") if args.get(1).is_some_and(|a| a == "fingerprint") => {
             let on = crate::vault::read_fingerprint(&crate::vault::vault_path());
             println!("{}", if on { "on" } else { "off" });

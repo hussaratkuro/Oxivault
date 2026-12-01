@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Oxivault",
+  "version": "0.2.1",
+  "description": "Fills and saves logins and two-step codes from your Oxivault vault.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1OCiwVbuGuOYvA1HvuRfns4dYfQVR9/Y76VfjPyRuGdMn0bt134J3f6W5scPfZn4ZVehOLZwAhHo6aZctToTo6mAIcTbyqHGzwAf/DEzHPjJJp49WmTWzacsLLAHUiJc9dhlJynFlea89c8DnvoeUJDDxMlJgzXxfzPIaHeSUT1QyC1doa0fXThcansfjp9w1oR2Z0AJ7Ap07QHv00oBoTaESdzoA/xtb40Z1ZrUty4XeSfiaJM5qeliPaSmo9potgDzRM1+hAyEoDZhPgs17YBAP28sZky8OIGjcCtW9SN5OyBmOKlH2mx0+9SulgEvlAhXQmc3NOQthewuyY6wBQIDAQAB",
+  "permissions": ["nativeMessaging", "storage", "activeTab", "privacy"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" }
+  ],
+  "action": {
+    "default_title": "Oxivault",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "commands": {
+    "fill": { "suggested_key": { "default": "Ctrl+Shift+L" }, "description": "Fill the login for this page" }
+  }
+}

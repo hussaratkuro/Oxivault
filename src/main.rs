@@ -3,9 +3,12 @@
 //! passwords to other apps (`oxivault credential get`).
 
 mod app;
+mod browser;
 mod cli;
 mod finger;
 mod passgen;
+mod phone;
+mod vaultmerge;
 mod import;
 mod theme;
 mod totp;
