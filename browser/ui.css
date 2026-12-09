@@ -1,0 +1,23 @@
+/* The add-on's own windows: its toolbar window and the sign-in window. */
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; background: #1e1e2e; color: #cdd6f4; font: 13px/1.4 system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: #181825; border-bottom: 1px solid #313244; }
+header img { width: 20px; height: 20px; }
+header b { flex: 1; }
+#state { font-size: 11px; color: #a6adc8; }
+main { padding: 8px 0; }
+.msg { padding: 8px 12px; color: #a6adc8; }
+.row { display: flex; align-items: center; gap: 8px; padding: 7px 12px; }
+.row:hover { background: #313244; }
+.who { flex: 1; min-width: 0; }
+.name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub { color: #a6adc8; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button { padding: 5px 10px; border-radius: 6px; border: 1px solid #45475a; background: none; color: #cdd6f4; cursor: pointer; font: inherit; }
+button.main { background: #cba6f7; border-color: #cba6f7; color: #1e1e2e; font-weight: 600; }
+.wide { display: block; margin: 6px 12px; width: calc(100% - 24px); padding: 8px; }
+.code { font-family: ui-monospace, monospace; color: #a6e3a1; }
+.bad { color: #f38ba8; }
+.pw { display: block; margin: 6px 12px 0; width: calc(100% - 24px); padding: 8px; border-radius: 6px; border: 1px solid #45475a;
+  background: #181825; color: #cdd6f4; font: inherit; }
+.pw:focus { outline: none; border-color: #cba6f7; }
+    

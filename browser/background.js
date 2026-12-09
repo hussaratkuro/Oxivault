@@ -142,6 +142,7 @@ async function fromPage(m, sender) {
 }
 
 async function fromPopup(m) {
+  if (String(m.op).startsWith("auth_")) return fromSignIn(m);
   switch (m.op) {
     case "unlock":
       return native({ op: "unlock", password: typeof m.password === "string" ? m.password : undefined });
@@ -197,5 +198,97 @@ chrome.runtime.onInstalled.addListener(quietBrowser);
 chrome.runtime.onStartup.addListener(quietBrowser);
 quietBrowser();
 connect(); // the helper holds the vault while the browser runs
+
+// Password-protected pages (htpasswd: the browser's own sign-in box, which
+// add-ons can't read). With the vault unlocked and exactly one login saved for
+// that site, it's sent at once. Otherwise (locked, none, several, or the saved
+// one refused) Oxivault's own sign-in window asks: unlock, pick a login, or
+// type one, which is then saved. "Use the browser's box" leaves it to Vivaldi.
+const answered = new Set();
+const asking = new Map(); // window key -> what it asks about, and how to answer
+const askingTabs = new Set();
+let nextAsk = 1;
+
+async function signIn(d) {
+  if (d.isProxy) return {};
+  const refused = answered.has(d.requestId);
+  answered.add(d.requestId);
+  setTimeout(() => answered.delete(d.requestId), 300000);
+  const r = await native({ op: "logins", url: d.url });
+  if (!refused && r.logins && r.logins.length === 1) {
+    const c = await native({ op: "fill", url: d.url, id: r.logins[0].id });
+    if (c.password) return { authCredentials: { username: c.username || "", password: c.password } };
+  }
+  if (r.state === "error") return {};
+  return askInWindow(d, refused ? "The saved login was refused. Type the right one (it's updated in Oxivault)." : "");
+}
+
+function askInWindow(d, note) {
+  if (askingTabs.has(d.tabId)) return Promise.resolve({});
+  askingTabs.add(d.tabId);
+  return new Promise((resolve) => {
+    const key = String(nextAsk++);
+    let windowId = null;
+    const done = (answer) => {
+      if (!asking.has(key)) return;
+      asking.delete(key);
+      askingTabs.delete(d.tabId);
+      resolve(answer);
+      if (windowId !== null) chrome.windows.remove(windowId).catch(() => {});
+    };
+    asking.set(key, { url: d.url, host: new URL(d.url).host, realm: d.realm || "", note, done, closed: (id) => id === windowId && done({}) });
+    chrome.windows.create({ url: chrome.runtime.getURL(`signin.html#${key}`), type: "popup", width: 420, height: 660, focused: true }, (w) => {
+      if (chrome.runtime.lastError || !w) return done({});
+      windowId = w.id;
+    });
+    setTimeout(() => done({}), 5 * 60 * 1000);
+  });
+}
+
+chrome.windows.onRemoved.addListener((id) => {
+  for (const a of [...asking.values()]) a.closed(id);
+});
+
+// The sign-in window's questions; the address is always the one that asked.
+async function fromSignIn(m) {
+  const a = asking.get(String(m.key));
+  if (!a) return { error: "This sign-in is over" };
+  switch (m.op) {
+    case "auth_info": {
+      const r = await native({ op: "logins", url: a.url });
+      const s = r.logins ? { state: "unlocked" } : await native({ op: "status" });
+      return { host: a.host, realm: a.realm, note: a.note, state: s.state, fingerprint: !!s.fingerprint, logins: r.logins || [] };
+    }
+    case "auth_pick": {
+      const c = await native({ op: "fill", url: a.url, id: String(m.id) });
+      if (!c.password) return { error: c.error || "That login has no password" };
+      a.done({ authCredentials: { username: c.username || "", password: c.password } });
+      return { ok: true };
+    }
+    case "auth_typed": {
+      const username = String(m.username || "");
+      const password = String(m.password || "");
+      if (!password) return { error: "Type the password" };
+      if (m.save) {
+        const r = await native({ op: "save", url: a.url, username, password });
+        if (r.error) return { error: r.error };
+      }
+      a.done({ authCredentials: { username, password } });
+      return { ok: true };
+    }
+    case "auth_browser":
+      a.done({});
+      return { ok: true };
+  }
+  return { error: "unknown request" };
+}
+
+chrome.webRequest.onAuthRequired.addListener(
+  (d, reply) => {
+    signIn(d).then(reply, () => reply({}));
+  },
+  { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] },
+  ["asyncBlocking"],
+);
 
 chrome.tabs.onRemoved.addListener((tab) => chrome.storage.session.remove([`p:${tab}`, `u:${tab}`]));
