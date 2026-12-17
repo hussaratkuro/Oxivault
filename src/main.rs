@@ -12,6 +12,7 @@ mod qr;
 mod sync;
 mod vaultmerge;
 mod import;
+mod sysfont;
 mod theme;
 mod totp;
 mod vault;
