@@ -1,0 +1,46 @@
+# Only the app's own files go to git; everything else in this folder
+# stays local.
+/*
+!/.gitignore
+!/.gitleaksignore
+!/Cargo.lock
+!/Cargo.toml
+!/LICENSE
+!/assets/
+!/browser/
+!/build.rs
+!/install-local.sh
+!/oxivault.png
+!/src/
+!/android/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+# The key that signs the phone app. Keep a copy of it somewhere safe.
+/android/oxivault.keystore
+/android/keystore.pass
+
+# No tests, screenshots or pictures other than the app icon.
+tests/
+test/
+shots/
+screenshots/
+snapshots/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.svg
+*.bmp
+!/oxivault.png
+# The phone app launcher icon (the same picture in Android sizes).
+!/android/app/src/main/res/**/*.png
+
+# Notes and descriptions stay local.
+*.md
+
+# The browser add-on's icons.
+!/browser/icons/*.png

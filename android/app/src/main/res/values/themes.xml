@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="icon_background">#0F8F8C</color>
+    <style name="Theme.Oxivault" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#1e1e2e</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

@@ -8,6 +8,8 @@ mod cli;
 mod finger;
 mod passgen;
 mod phone;
+mod qr;
+mod sync;
 mod vaultmerge;
 mod import;
 mod theme;

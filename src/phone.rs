@@ -1,184 +1,152 @@
-//! The phone paired with Oxidroid. With "Keep a copy on the phone" on, each
-//! saved vault file goes to Oxidroid with the vault's key, and on to the phone,
-//! which keeps the key behind its fingerprint. Edits made there come back as
-//! the phone's whole sealed file and merge in while the vault is open (an
-//! item changed on both sides is kept twice). While the vault is locked the
-//! phone can unlock it: Oxidroid asks with a fresh challenge each time and
-//! hands the key over only for a fitting answer, once.
-//!
-//! Oxidroid's socket (`$XDG_RUNTIME_DIR/oxidroid-vault.sock`, yours only)
-//! speaks JSON lines; see Oxidroid's PROTOCOL.md, "Oxivault".
+//! The copy on the phone (the Oxivault app there), through the Oxisync relay.
+//! While the vault is open, each saved file goes up as `state`: the same
+//! file as on disk, still locked with the master password, sealed once more
+//! for the pairing. What was changed on the phone comes back as `edit`, the
+//! phone's whole file, and merges in here (an item changed on both sides is
+//! kept twice). The phone sends one edit, then waits for a `state` that says
+//! it was taken in, so each edit starts from something this PC has seen.
 
-use crate::vault::{b64_decode, b64_encode, Vault};
+use crate::sync::Pairing;
+use crate::vault::Vault;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
-use zeroize::Zeroizing;
 
-pub fn socket() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("oxidroid-vault.sock")
+#[derive(Default)]
+struct Shared {
+    pairing: Option<Pairing>,
+    loaded: bool,
+    /// The saved file last handed to the worker, and what waits to go up.
+    sent: String,
+    put: Option<String>,
+    /// The phone's last edit taken in, while the vault is open.
+    watch: Option<u64>,
 }
 
-/// What the phone did, for the window.
+static SHARED: Mutex<Shared> = Mutex::new(Shared { pairing: None, loaded: false, sent: String::new(), put: None, watch: None });
+
+fn file() -> PathBuf {
+    crate::vault::vault_path().with_file_name("sync.json")
+}
+
+fn shared() -> std::sync::MutexGuard<'static, Shared> {
+    let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::mem::replace(&mut s.loaded, true) {
+        s.pairing = Pairing::load(&file());
+    }
+    s
+}
+
+pub fn pairing() -> Option<Pairing> {
+    shared().pairing.clone()
+}
+
+pub fn pair() -> Result<(), String> {
+    let p = Pairing::create(&file())?;
+    let mut s = shared();
+    (s.pairing, s.put) = (Some(p), None);
+    s.sent.clear();
+    Ok(())
+}
+
+pub fn unpair() -> Result<(), String> {
+    let Some(p) = shared().pairing.take() else { return Ok(()) };
+    p.remove(&file())
+}
+
 pub enum Heard {
-    /// The key, approved on the phone.
-    Key(Zeroizing<[u8; 32]>),
-    No(String),
+    Edit(String, u64),
+    Trouble(String),
 }
 
 pub struct Phone {
-    rx: Receiver<Value>,
-    out: Arc<Mutex<Option<UnixStream>>>,
-    /// The paired phone's name, while it's connected.
-    pub name: String,
-    pub on: bool,
-    /// The phone holds this vault's key.
-    pub copy: bool,
-    pub asking: bool,
-    /// Said no, or didn't fit: asked again only on request.
-    pub refused: bool,
-    /// The phone's latest edit not taken in yet.
-    pub edit: Option<(String, u64)>,
-    sent: String,
-    copying: bool,
-    /// Said once that Oxidroid can't be reached; when it started looking.
-    warned: bool,
-    since: std::time::Instant,
+    rx: Receiver<Heard>,
 }
 
 impl Phone {
-    /// Keeps trying to reach Oxidroid in the background.
-    pub fn start(ctx: &eframe::egui::Context, path: PathBuf) -> Self {
+    pub fn start(ctx: &eframe::egui::Context) -> Self {
         let (tx, rx) = channel();
-        let out: Arc<Mutex<Option<UnixStream>>> = Arc::default();
-        let (o, ctx) = (out.clone(), ctx.clone());
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let (mut said, mut n) = (String::new(), 0u32);
             loop {
-                if let Ok(s) = UnixStream::connect(&path) {
-                    s.set_write_timeout(Some(Duration::from_secs(2))).ok();
-                    if let Ok(w) = s.try_clone() {
-                        (&w).write_all(b"{\"t\":\"hello\"}\n").ok();
-                        *o.lock().unwrap() = Some(w);
-                        for line in BufReader::new(s).lines().map_while(Result::ok) {
-                            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                                if tx.send(v).is_err() {
-                                    return;
-                                }
-                                ctx.request_repaint();
-                            }
+                std::thread::sleep(Duration::from_secs(3));
+                n += 1;
+                let (pairing, put, watch) = {
+                    let s = shared();
+                    (s.pairing.clone(), s.put.clone(), s.watch)
+                };
+                let Some(p) = pairing else { continue };
+                let mut r = Ok(());
+                if let Some(text) = put {
+                    r = p.put("state", text.as_bytes()).map(drop);
+                    if r.is_ok() {
+                        let mut s = shared();
+                        if s.put.as_ref() == Some(&text) {
+                            s.put = None;
                         }
-                        o.lock().unwrap().take();
-                        if tx.send(json!({ "t": "gone" })).is_err() {
-                            return;
-                        }
-                        ctx.request_repaint();
                     }
                 }
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        });
-        Self { rx, out, name: String::new(), on: false, copy: false, asking: false, refused: false, edit: None, sent: String::new(), copying: false, warned: false, since: std::time::Instant::now() }
-    }
-
-    /// Someone to ask: the phone is there and holds the key.
-    pub fn ready(&self) -> bool {
-        self.on && self.copy
-    }
-
-    fn line(&self, v: Value) {
-        let mut o = self.out.lock().unwrap();
-        if o.as_mut().is_some_and(|s| s.write_all(format!("{v}\n").as_bytes()).is_err()) {
-            *o = None;
-        }
-    }
-
-    pub fn take(&mut self) -> Vec<Heard> {
-        let mut heard = vec![];
-        for v in self.rx.try_iter().collect::<Vec<_>>() {
-            match v["t"].as_str().unwrap_or_default() {
-                "state" => {
-                    let was = (self.on, self.copy);
-                    self.name = v["phone"].as_str().unwrap_or_default().to_string();
-                    (self.on, self.copy) = (v["on"] == true, v["copy"] == true);
-                    if (self.on, self.copy) != was {
-                        self.refused = false;
-                        // The phone may need the file again.
-                        self.sent.clear();
-                    }
-                    if !self.on {
-                        self.asking = false;
-                    }
-                }
-                "asking" => self.asking = true,
-                "edit" => {
-                    if let (Some(f), Some(rev)) = (v["file"].as_str(), v["rev"].as_u64()) {
-                        self.edit = Some((f.to_string(), rev));
-                    }
-                }
-                "key" => {
-                    self.asking = false;
-                    let k = v["key"].as_str().and_then(b64_decode).and_then(|k| <[u8; 32]>::try_from(k).ok());
-                    heard.push(match k {
-                        Some(k) => Heard::Key(Zeroizing::new(k)),
-                        None => Heard::No("The phone's answer didn't fit".into()),
+                let mut heard = None;
+                if let (Ok(()), Some(after), true) = (&r, watch, n % 5 == 0) {
+                    r = p.get("edit", after).and_then(|got| {
+                        let Some((rev, body)) = got else { return Ok(()) };
+                        let v: Value = serde_json::from_slice(&body).map_err(|_| "The phone's edit isn't as expected".to_string())?;
+                        heard = Some(Heard::Edit(v["file"].as_str().ok_or("The phone's edit isn't as expected")?.to_string(), rev));
+                        Ok(())
                     });
                 }
-                "no" => {
-                    (self.asking, self.refused) = (false, true);
-                    heard.push(Heard::No(v["why"].as_str().unwrap_or("The phone said no").to_string()));
+                // Trouble is said once, until something works again.
+                match r {
+                    Ok(()) => said.clear(),
+                    Err(e) if e != said => {
+                        said = e.clone();
+                        heard = Some(Heard::Trouble(e));
+                    }
+                    Err(_) => {}
                 }
-                "gone" => (self.on, self.copy, self.asking, self.sent) = (false, false, false, String::new()),
-                _ => {}
+                if let Some(h) = heard {
+                    if tx.send(h).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
             }
-        }
-        heard
+        });
+        Self { rx }
     }
 
-    pub fn ask(&mut self) {
-        (self.asking, self.refused) = (true, false);
-        self.line(json!({ "t": "ask" }));
-    }
-
-    pub fn cancel(&mut self) {
-        if std::mem::take(&mut self.asking) {
-            self.line(json!({ "t": "cancel" }));
-        }
-    }
-
-    /// While the vault is open: the saved file and key to the phone when
-    /// either changed, or the copy given up when it was turned off. Says
-    /// once when Oxidroid can't be reached, so the copy waits.
-    pub fn keep(&mut self, v: &Vault) -> Option<String> {
-        let Some(path) = &v.path else { return None };
-        if !v.data.settings.phone_copy {
-            if std::mem::take(&mut self.copying) {
-                self.line(json!({ "t": "forget" }));
-                self.sent.clear();
-            }
+    /// Once a second or so. With the vault open: the phone's edits in, the
+    /// saved file out. What to tell, and whether it's good news.
+    pub fn tick(&mut self, vault: Option<&mut Vault>) -> Option<(String, bool)> {
+        let Some(v) = vault else {
+            shared().watch = None;
             return None;
+        };
+        let mut say = None;
+        for h in self.rx.try_iter() {
+            say = Some(match h {
+                Heard::Edit(file, rev) => match take_edit(v, &file, rev) {
+                    Ok(0) => ("Took in the changes from the phone".to_string(), true),
+                    Ok(n) => (format!("Took in the changes from the phone; {n} changed here too, so both versions are kept"), true),
+                    Err(e) => (e, false),
+                },
+                Heard::Trouble(e) => (e, false),
+            });
         }
-        self.copying = true;
-        if self.out.lock().unwrap().is_none() {
-            // A moment to connect first.
-            if self.warned || self.since.elapsed() < Duration::from_secs(6) {
-                return None;
-            }
-            self.warned = true;
-            return Some("Oxidroid isn't running, so the phone's copy waits until it is".into());
+        let mut s = shared();
+        s.watch = Some(v.data.phone_merged);
+        if s.pairing.is_none() {
+            return say;
         }
-        self.warned = false;
-        let Ok(file) = std::fs::read_to_string(path) else { return None };
-        if file == self.sent {
-            return None;
+        let Some(file) = v.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else { return say };
+        if file != s.sent {
+            s.put = Some(json!({ "file": file, "merged": v.data.phone_merged }).to_string());
+            s.sent = file;
         }
-        let key = Zeroizing::new(b64_encode(v.key()));
-        self.line(json!({ "t": "put", "file": file, "key": *key, "merged": v.data.phone_merged }));
-        self.sent = file;
-        None
+        say
     }
 }
 
@@ -231,7 +199,6 @@ mod tests {
         let mut v = Vault::create(Some(path.clone()), "master pw", "", Kdf { m_kib: 1024, t: 1, p: 1 }).unwrap();
         let item = |id: &str, name: &str, at: i64| Item { id: id.into(), name: name.into(), updated: at, ..Item::new(Kind::Login) };
         v.data.items = vec![item("a", "Mail", 1), item("b", "Bank", 1), item("c", "Forum", 1)];
-        v.data.settings.phone_copy = true;
         v.save().unwrap();
         // The phone's copy, as sent, edited there: Bank, and Forum also here.
         let mut phone = Vault::read_with(&std::fs::read_to_string(&path).unwrap(), v.key()).unwrap();

@@ -254,8 +254,6 @@ fn status_bar(screen: &Screen, ui: &mut Ui, pal: &Palette, theme: &str) {
 
 /// Returns (unlock or create was asked for, fingerprint was asked for).
 fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
-    let phone = app.phone.as_ref().filter(|p| p.ready()).map(|p| (p.name.clone(), p.asking));
-    let mut again = false;
     let Screen::Locked(l) = &mut app.screen else { return (false, false) };
     let (mut submit, mut finger) = (false, false);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.base)).show(ui, |ui| {
@@ -351,17 +349,6 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
                             finger = true;
                         }
                     }
-                    if let Some((name, asking)) = phone.as_ref().filter(|_| !l.create && !l.busy) {
-                        ui.add_space(6.0);
-                        if *asking {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(format!("Or approve it on {name} with its fingerprint"));
-                            });
-                        } else if ui.add(egui::Button::new(format!("\u{f10b}  Ask {name} again")).min_size(vec2(ui.available_width(), 34.0))).clicked() {
-                            again = true;
-                        }
-                    }
                     if !l.create {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -376,11 +363,6 @@ fn lock_screen(app: &mut App, ui: &mut Ui, pal: &Palette) -> (bool, bool) {
                 });
         });
     });
-    if again {
-        if let Some(p) = &mut app.phone {
-            p.refused = false;
-        }
-    }
     (submit, finger)
 }
 
@@ -1673,15 +1655,14 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
                 }
             });
         });
-        ui.checkbox(&mut set.phone_copy, "Keep a copy on the phone (through Oxidroid)").on_hover_text(
-            "Each save goes, still encrypted, to the phone paired with Oxidroid, with the vault's key, which the phone keeps behind its fingerprint. Edits there come back and merge here, and the phone can approve unlocking this vault",
-        );
     });
     if before != s.vault.data.settings {
         s.save(notice);
     }
     section_title(ui, "FINGERPRINT", pal);
     card(ui, pal, |ui| fingerprint_settings(s, st, ui, pal, notice));
+    section_title(ui, "PHONE", pal);
+    card(ui, pal, |ui| phone_settings(st, ui, pal, notice));
     section_title(ui, "MASTER PASSWORD", pal);
     card(ui, pal, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -1744,6 +1725,46 @@ fn settings_modal(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Pa
         keep = false;
     }
     keep
+}
+
+fn phone_settings(st: &mut SettingsState, ui: &mut Ui, pal: &Palette, notice: &mut Notice) {
+    let note = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).size(12.0).color(pal.subtext0));
+    let Some(p) = crate::phone::pairing() else {
+        st.pair_qr = None;
+        ui.label("Keep a copy of this vault in the Oxivault app on your phone.");
+        note(ui, "Each save goes to your sync relay, still locked with your master password, and changes made on the phone come back and merge in here.");
+        if crate::sync::relay().is_none() {
+            note(ui, "The sync relay isn't set up on this PC yet: run Oxisync's setup.sh once.");
+        } else if ui.button("\u{f10b}  Pair a phone").clicked() {
+            if let Err(e) = crate::phone::pair() {
+                notice.say(e, false);
+            }
+        }
+        return;
+    };
+    ui.label("A phone can follow this vault.");
+    note(ui, "Scan the code in the Oxivault app on the phone. The phone still asks for your master password; the code alone opens nothing, but keep it to yourself.");
+    ui.horizontal(|ui| {
+        if ui.button(if st.pair_qr.is_some() { "Hide the code" } else { "\u{f029}  Show the pairing code" }).clicked() {
+            st.pair_qr = match st.pair_qr.take() {
+                Some(_) => None,
+                None => crate::qr::render(&p.uri("oxivault"), 1).and_then(|(_, total)| crate::qr::render(&p.uri("oxivault"), crate::qr::module_px(total, 300.0, ui.ctx().pixels_per_point()))).map(|(img, _)| {
+                    ui.ctx().load_texture("pairing", egui::ColorImage::from_gray([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::NEAREST)
+                }),
+            };
+        }
+        if ui.button(RichText::new("Unpair").color(pal.red)).on_hover_text("The relay forgets this vault's copy, and the phone stops following").clicked() {
+            st.pair_qr = None;
+            match crate::phone::unpair() {
+                Ok(()) => notice.say("The phone no longer follows this vault", true),
+                Err(e) => notice.say(format!("Unpaired here, but the relay's copy stays: {e}"), false),
+            }
+        }
+    });
+    if let Some(t) = &st.pair_qr {
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| ui.add(egui::Image::new(t).fit_to_exact_size(t.size_vec2() / ui.ctx().pixels_per_point())));
+    }
 }
 
 fn fingerprint_settings(s: &mut Session, st: &mut SettingsState, ui: &mut Ui, pal: &Palette, notice: &mut Notice) {

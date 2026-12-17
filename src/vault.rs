@@ -186,13 +186,11 @@ pub struct Settings {
     /// Seconds before a copied secret is cleared from the clipboard; 0 never.
     pub clipboard_secs: u32,
     pub generator: GenOptions,
-    /// Send each save to the phone paired with Oxidroid.
-    pub phone_copy: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_lock_min: 15, clipboard_secs: 30, generator: GenOptions::default(), phone_copy: false }
+        Self { auto_lock_min: 15, clipboard_secs: 30, generator: GenOptions::default() }
     }
 }
 

@@ -85,6 +85,8 @@ pub struct SettingsState {
     pub finger_pw: String,
     pub finger_error: Option<String>,
     pub finger_scan: Option<Scan<()>>,
+    /// The pairing code for the phone, while it's shown.
+    pub pair_qr: Option<egui::TextureHandle>,
 }
 
 pub enum Modal {
@@ -146,11 +148,11 @@ pub struct App {
     pub notice: Notice,
     pub last_input: Instant,
     unlock_rx: Option<Receiver<Result<Vault, String>>>,
-    /// The phone, through Oxidroid.
-    pub phone: Option<crate::phone::Phone>,
+    /// The copy on the phone.
+    phone: Option<crate::phone::Phone>,
+    phone_poll: Instant,
     /// The browser add-on's way in.
     bridge: Option<crate::browser::Bridge>,
-    phone_poll: Instant,
     /// --screenshot: file and frames drawn so far.
     shot: Option<(PathBuf, u32)>,
     shot_rx: Option<Receiver<Result<(), String>>>,
@@ -385,7 +387,7 @@ impl App {
             Screen::Locked(Lock::new(!path.exists()))
         };
         let wait = shot.is_none();
-        let mut app = Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, phone: wait.then(|| crate::phone::Phone::start(&cc.egui_ctx, crate::phone::socket())), phone_poll: Instant::now(), bridge: wait.then(|| crate::browser::Bridge::start(&cc.egui_ctx, path.clone())).flatten(), shot: shot.map(|p| (p, 0)), shot_rx: None };
+        let mut app = Self { pal: watcher.palette, watcher, last_poll: Instant::now(), screen, notice: Notice::default(), last_input: Instant::now(), unlock_rx: None, phone: wait.then(|| crate::phone::Phone::start(&cc.egui_ctx)), phone_poll: Instant::now(), bridge: wait.then(|| crate::browser::Bridge::start(&cc.egui_ctx, path.clone())).flatten(), shot: shot.map(|p| (p, 0)), shot_rx: None };
         // At start only: after an auto-lock the reader stays free for the screen lock.
         if wait {
             app.unlock_finger(&cc.egui_ctx);
@@ -478,7 +480,16 @@ impl App {
                 }
             }
         }
-        self.phone_tick();
+        if self.phone_poll.elapsed() >= Duration::from_secs(1) {
+            self.phone_poll = Instant::now();
+            let vault = match &mut self.screen {
+                Screen::Open(s) => Some(&mut s.vault),
+                _ => None,
+            };
+            if let Some((text, good)) = self.phone.as_mut().and_then(|p| p.tick(vault)) {
+                self.notice.say(text, good);
+            }
+        }
         if self.last_poll.elapsed() >= Duration::from_secs(2) {
             self.last_poll = Instant::now();
             if self.watcher.poll() {
@@ -540,59 +551,6 @@ impl App {
         }
     }
 
-    /// The phone's answers, edits and copy.
-    fn phone_tick(&mut self) {
-        use crate::phone::Heard;
-        let Some(p) = &mut self.phone else { return };
-        for h in p.take() {
-            let Screen::Locked(l) = &mut self.screen else {
-                // Open: Oxidroid didn't take the copy.
-                if let Heard::No(why) = h {
-                    self.notice.say(why, false);
-                }
-                continue;
-            };
-            match h {
-                Heard::Key(k) => match Vault::open_key(&crate::vault::vault_path(), &k) {
-                    Ok(v) => {
-                        self.screen = Screen::Open(Box::new(Session::new(v)));
-                        self.last_input = Instant::now();
-                        self.notice.say(format!("Unlocked with {}", p.name), true);
-                    }
-                    Err(e) => {
-                        l.error = Some(e);
-                        p.refused = true;
-                    }
-                },
-                Heard::No(why) => l.error = Some(why),
-            }
-        }
-        match &mut self.screen {
-            Screen::Locked(l) => {
-                if !l.create && !l.busy && p.ready() && !p.asking && !p.refused {
-                    p.ask();
-                }
-            }
-            Screen::Open(s) => {
-                p.cancel();
-                if self.phone_poll.elapsed() < Duration::from_secs(1) {
-                    return;
-                }
-                self.phone_poll = Instant::now();
-                if let Some((file, rev)) = p.edit.take().filter(|_| s.vault.data.settings.phone_copy) {
-                    match crate::phone::take_edit(&mut s.vault, &file, rev) {
-                        Ok(0) => self.notice.say("Took in the changes from the phone", true),
-                        Ok(n) => self.notice.say(format!("Took in the changes from the phone; {n} changed here too, so both versions are kept"), true),
-                        Err(e) => self.notice.say(e, false),
-                    }
-                }
-                if let Some(why) = p.keep(&s.vault) {
-                    self.notice.say(why, false);
-                }
-            }
-        }
-    }
-
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, frames)) = &mut self.shot else { return };
         *frames += 1;
@@ -645,7 +603,7 @@ impl ImportState {
 
 impl SettingsState {
     pub fn new(hint: &str) -> Self {
-        Self { old: String::new(), new: String::new(), confirm: String::new(), hint: hint.into(), error: None, finger_pw: String::new(), finger_error: None, finger_scan: None }
+        Self { old: String::new(), new: String::new(), confirm: String::new(), hint: hint.into(), error: None, finger_pw: String::new(), finger_error: None, finger_scan: None, pair_qr: None }
     }
 }
 

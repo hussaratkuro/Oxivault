@@ -23,6 +23,8 @@ des = "0.8"
 rusqlite = { version = "0.37", features = ["bundled"] }
 bip39 = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+qrcode = { version = "0.14", default-features = false }
 
 [profile.release]
 lto = "thin"

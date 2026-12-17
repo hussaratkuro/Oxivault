@@ -1,6 +1,4 @@
-//! Merging the vault's items with the phone's copy (Oxidroid). The same file is
-//! `vaultmerge.rs` in Oxidroid, where its tests run it against a simulated
-//! phone; keep the two identical.
+//! Merging the vault's items with the copy edited on the phone.
 //!
 //! A three-way merge by item id. `base` holds each item's `updated` from when
 //! the two sides last agreed, so only equality of those times counts and the
